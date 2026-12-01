@@ -1,0 +1,204 @@
+# Fork 发版工作流：在 GitHub Actions 上构建 arm64 运行时 + APK，并发布到本仓库的
+# GitHub Release。流程遵循 docs/release.md 的资产约定（dsh-go-<版本>-arm64.apk、
+# SHA256SUMS、update.json），但只发 GitHub 这一条线路，不涉及上游的 R2 / 下载桶。
+#
+# 用法（本仓库 Actions 页手动触发，或 gh workflow run release.yml --ref main）：
+#   - 默认构建 app/pubspec.yaml 里的版本名，tag = v<版本名>。
+#   - 签名：默认每次运行生成一把临时密钥（仅适合 fork 自用测试包，无法覆盖官方安装）。
+#     要固定签名，配置仓库 Secrets：
+#       ANDROID_KEYSTORE_BASE64   base64 编码的 .jks
+#       ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_PASSWORD / ANDROID_KEY_ALIAS
+#     并把密钥离线备份（见 docs/release.md「签名」）。
+#   - 出于上游许可与资产条款（AGPL-3.0 + ASSETS.md），发布正文注明上游出处；
+#     不含官方桌宠资源包（--no-companion），不嵌入内测令牌（DSH_BETA_TOKEN_FILE=）。
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "版本名（默认取 app/pubspec.yaml；改动会临时写入本次构建）"
+        required: false
+        type: string
+      prerelease:
+        description: "标记为预发布（版本名带 - 时自动开启）"
+        required: false
+        type: boolean
+        default: false
+      publish:
+        description: "构建成功后发布 GitHub Release（关闭则只留 Actions 工件）"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FLUTTER_VERSION: 3.47.7
+  TZ: Asia/Shanghai
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve version
+        id: ver
+        run: |
+          name='${{ inputs.version_name }}'
+          if [ -z "$name" ]; then
+            name=$(sed -n 's/^version:[[:space:]]*\([^+[:space:]]*\).*/\1/p' app/pubspec.yaml)
+          fi
+          [[ $name =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "bad version: $name"; exit 1; }
+          # 版本名与 pubspec 不一致时只改本次工作区副本，不提交。
+          sed -i "s/^version:.*/version: ${name}+1/" app/pubspec.yaml
+          pre=false
+          case "$name" in *-*) pre=true ;; esac
+          [ '${{ inputs.prerelease }}' = 'true' ] && pre=true
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "tag=v$name" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Flutter dependencies
+        working-directory: app
+        env:
+          PUB_HOSTED_URL: https://pub.flutter-io.cn
+          FLUTTER_STORAGE_BASE_URL: https://storage.flutter-io.cn
+        run: |
+          flutter pub get --enforce-lockfile
+          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > android/local.properties
+
+      - name: Ensure pinned NDK for tawcroot
+        run: |
+          ndk=$(python3 -c "import json;print(json.load(open('runtime/tawcroot/source.json'))['ndkVersion'])")
+          [ -d "$ANDROID_HOME/ndk/$ndk" ] || sdkmanager "ndk;$ndk"
+
+      - name: Restore runtime download cache
+        id: rtcache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/.cache
+          key: runtime-downloads-v1-${{ hashFiles('runtime/build-runtime.sh', 'runtime/locks/**') }}
+          restore-keys: runtime-downloads-v1-
+
+      - name: Build arm64 runtime
+        run: bash runtime/build-runtime.sh arm64-v8a
+
+      - name: Check runtime bundle
+        run: python3 -I tooling/check_runtime_bundle.py arm64
+
+      - name: Save runtime download cache
+        if: steps.rtcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/.cache
+          key: ${{ steps.rtcache.outputs.cache-primary-key }}
+
+      - name: Prepare signing key
+        env:
+          KS_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/keys"
+          if [ -n "$KS_BASE64" ]; then
+            printf '%s' "$KS_BASE64" | base64 -d > "$RUNNER_TEMP/keys/release.jks"
+            alias="$KEY_ALIAS"
+          else
+            echo "::warning::未配置 ANDROID_KEYSTORE_* Secrets，本次使用一次性随机密钥签名；不能覆盖其他签名的已装版本，正式对外分发前请配置固定密钥。"
+            KS_PASS=$(openssl rand -hex 16); KEY_PASS="$KS_PASS"; alias=dsh
+            keytool -genkeypair -v -keystore "$RUNNER_TEMP/keys/release.jks" \
+              -keyalg RSA -keysize 4096 -validity 10000 -alias "$alias" \
+              -storepass "$KS_PASS" -keypass "$KEY_PASS" \
+              -dname "CN=DSH Go Fork, O=community"
+          fi
+          umask 077
+          {
+            echo "storeFile=$RUNNER_TEMP/keys/release.jks"
+            echo "storePassword=$KS_PASS"
+            echo "keyAlias=$alias"
+            echo "keyPassword=$KEY_PASS"
+          } > app/android/key.properties
+
+      - name: Build release APK (arm64)
+        env:
+          DSH_BETA_TOKEN_FILE: ''
+          PUB_HOSTED_URL: https://pub.flutter-io.cn
+          FLUTTER_STORAGE_BASE_URL: https://storage.flutter-io.cn
+          DSH_MAVEN_MIRRORS: 0
+        run: bash tooling/build-apk.sh -f arm64 --no-companion --keep-daemon
+
+      - name: Verify signing
+        run: |
+          apksigner=$(ls -1d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$apksigner" verify -v --min-sdk-version 21 --print-certs \
+            app/build/app/outputs/flutter-apk/app-arm64-release.apk
+
+      - name: Release notes
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          本仓库为社区 fork 的自构建版本，非官方发布。
+
+          - 上游主仓库：https://github.com/ccch1mneyyy/dsh-go （作者 ccch1mneyyy）
+          - 本包为 arm64 自构建 APK，未包含官方桌宠资源包，未嵌入内测通道令牌。
+          - 签名与官方版本不同：安装前需卸载官方版或其他签名的版本（会清空应用数据）。
+          - 许可：AGPL-3.0（sdk/、examples/ 为 MIT）；名称与形象资产遵循上游 ASSETS.md。
+          NOTES
+
+      - name: Prepare release assets
+        run: |
+          python3 tooling/release_assets.py --notes "$RUNNER_TEMP/notes.md" --delta-from 0
+          # update.json 的 page 指向本仓库，而不是上游。
+          python3 - <<'PY'
+          import json, os, pathlib
+          p = pathlib.Path("dist/update.json")
+          m = json.loads(p.read_text())
+          m["page"] = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/tag/{m['tag']}"
+          p.write_text(json.dumps(m, ensure_ascii=False, indent=2) + "\n")
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist-${{ steps.ver.outputs.name }}
+          path: dist
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag='${{ steps.ver.outputs.tag }}'
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag 已存在，改为上传/覆盖资产"
+            gh release upload "$tag" dist/* --clobber
+          else
+            pre_flag=''
+            [ '${{ steps.ver.outputs.prerelease }}' = 'true' ] && pre_flag='--prerelease'
+            gh release create "$tag" dist/* \
+              --title "DSH Go ${{ steps.ver.outputs.name }}（fork 自构建）" \
+              --notes-file "$RUNNER_TEMP/notes.md" \
+              --target "$GITHUB_SHA" $pre_flag
+          fi
