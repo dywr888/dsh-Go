@@ -90,7 +90,9 @@ jobs:
       - name: Ensure pinned NDK for tawcroot
         run: |
           ndk=$(python3 -c "import json;print(json.load(open('runtime/tawcroot/source.json'))['ndkVersion'])")
-          [ -d "$ANDROID_HOME/ndk/$ndk" ] || sdkmanager "ndk;$ndk"
+          sdkmanager=$(ls -1d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
+          [ -n "$sdkmanager" ] || sdkmanager=$(command -v sdkmanager)
+          [ -d "$ANDROID_HOME/ndk/$ndk" ] || yes | "$sdkmanager" "ndk;$ndk"
 
       - name: Restore runtime download cache
         id: rtcache
