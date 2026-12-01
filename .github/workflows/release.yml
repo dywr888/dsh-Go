@@ -81,8 +81,6 @@ jobs:
 
       - name: Flutter dependencies
         working-directory: app
-        env:
-          FLUTTER_STORAGE_BASE_URL: https://storage.flutter-io.cn
         run: |
           flutter pub get --enforce-lockfile
           printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > android/local.properties
@@ -148,7 +146,6 @@ jobs:
       - name: Build release APK (arm64)
         env:
           DSH_BETA_TOKEN_FILE: ''
-          FLUTTER_STORAGE_BASE_URL: https://storage.flutter-io.cn
           DSH_MAVEN_MIRRORS: 0
         run: bash tooling/build-apk.sh -f arm64 --no-companion --keep-daemon
 
