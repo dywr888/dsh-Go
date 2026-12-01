@@ -93,6 +93,9 @@ jobs:
           sdkmanager=$(ls -1d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
           [ -n "$sdkmanager" ] || sdkmanager=$(command -v sdkmanager)
           [ -d "$ANDROID_HOME/ndk/$ndk" ] || yes | "$sdkmanager" "ndk;$ndk"
+          # Gradle resolves the highest installed NDK when flutter.ndkVersion is absent;
+          # tawcroot needs exactly the pinned one. Point it there explicitly.
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
 
       - name: Restore runtime download cache
         id: rtcache
